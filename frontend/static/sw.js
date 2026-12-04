@@ -1,7 +1,7 @@
-/* MovilChat · service worker
-   La app funciona sin conexión para abrir, pero los mensajes necesitan red. */
+/* MovilChat — service worker
+   La app abre sin conexión; los mensajes necesitan red. */
 
-const VERSION = "movilchat-v2";
+const VERSION = "movilchat-v3";
 const SHELL = [
   "/",
   "/offline.html",

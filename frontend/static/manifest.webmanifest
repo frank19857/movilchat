@@ -1,14 +1,14 @@
 {
-  "name": "MovilChat · Chat privado",
+  "name": "MovilChat — Chat privado",
   "short_name": "MovilChat",
-  "description": "Chat privado por código. Habla con quien quieras desde el móvil o el ordenador, sin cuentas.",
+  "description": "Chat privado entre dos personas. Crea tu cuenta, busca a alguien por su usuario y habla en tiempo real.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#070b14",
-  "theme_color": "#070b14",
+  "background_color": "#0b141a",
+  "theme_color": "#202c33",
   "lang": "es",
   "dir": "ltr",
   "categories": ["social", "communication"],
@@ -30,14 +30,6 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
-    }
-  ],
-  "shortcuts": [
-    {
-      "name": "Crear chat",
-      "short_name": "Crear",
-      "url": "/?new=1",
-      "icons": [{ "src": "/static/icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
 }

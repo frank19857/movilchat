@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MovilChat · Sin conexión</title>
-  <meta name="theme-color" content="#070b14">
+  <meta name="theme-color" content="#202c33">
   <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
   <style>
     :root { color-scheme: dark; }
@@ -15,39 +15,39 @@
       place-items: center;
       padding: 24px;
       background:
-        radial-gradient(900px 520px at 50% -10%, rgba(62, 224, 165, .10), transparent 60%),
-        linear-gradient(180deg, #0a1120, #070b14 60%);
-      color: #eaf2ff;
+        radial-gradient(900px 520px at 50% -10%, rgba(0, 168, 132, .16), transparent 60%),
+        #0b141a;
+      color: #e9edef;
       font-family: "Segoe UI", -apple-system, Roboto, Arial, sans-serif;
       text-align: center;
     }
     .card {
       width: min(100%, 360px);
       padding: 30px 24px;
-      border-radius: 22px;
-      background: rgba(18, 28, 46, .85);
-      border: 1px solid rgba(140, 170, 210, .24);
-      box-shadow: 0 30px 70px rgba(0, 0, 0, .45);
+      border-radius: 20px;
+      background: #111b21;
+      border: 1px solid #2a3942;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, .5);
     }
     .mark {
       width: 64px; height: 64px;
       margin: 0 auto 16px;
       display: grid; place-items: center;
-      border-radius: 20px;
-      background: linear-gradient(145deg, #3ee0a5, #29c9d6);
-      color: #04241b;
+      border-radius: 50%;
+      background: rgba(0, 168, 132, .14);
+      color: #06cf9c;
       font-size: 30px;
     }
     h1 { font-size: 1.25rem; margin-bottom: 8px; }
-    p { color: #93a6c2; font-size: .88rem; line-height: 1.6; }
+    p { color: #8696a0; font-size: .88rem; line-height: 1.6; }
     button {
       margin-top: 20px;
       width: 100%;
       padding: 13px 18px;
       border: 0;
-      border-radius: 14px;
-      background: linear-gradient(135deg, #3ee0a5, #29c9d6);
-      color: #04241b;
+      border-radius: 12px;
+      background: #00a884;
+      color: #062b24;
       font: inherit;
       font-weight: 650;
       cursor: pointer;
@@ -56,7 +56,7 @@
 </head>
 <body>
   <main class="card">
-    <div class="mark">#</div>
+    <div class="mark">✆</div>
     <h1>Sin conexión</h1>
     <p>MovilChat necesita internet para enviar y recibir mensajes. Comprueba tu conexión y vuelve a intentarlo.</p>
     <button onclick="location.reload()">Reintentar</button>

@@ -14,5 +14,5 @@ COPY frontend ./frontend
 
 EXPOSE 8000
 
-# Un solo proceso: las salas viven en memoria.
+# Un solo proceso: la presencia de los WebSocket vive en memoria.
 CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips=*"]

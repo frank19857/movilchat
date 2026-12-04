@@ -1,371 +1,296 @@
-"""MovilChat — chat privado por WebSocket.
+"""MovilChat — chat privado con cuentas, estilo WhatsApp.
 
-- Salas privadas de 2 personas con código de 5 caracteres.
-- Historial para quien entra después y para reconexiones.
-- Indicador de "escribiendo…", avisos de conexión y reconexión con gracia.
-- Sin cuentas ni base de datos: todo en memoria.
+- Registro e inicio de sesión con usuario y contraseña.
+- Chats privados de dos personas (se abren por nombre de usuario).
+- Mensajes en tiempo real por WebSocket, historial y confirmaciones de leído.
+- Presencia (en línea / última vez) e indicador de "escribiendo…".
+- Base de datos: SQLite en local, PostgreSQL en producción.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import random
 import re
 import time
-import uuid
-from collections import deque
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
-VERSION = "1.0.0"
+from . import db, security
+
+VERSION = "2.0.0"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 STATIC_DIR = FRONTEND_DIR / "static"
 INDEX_FILE = FRONTEND_DIR / "index.html"
 
-MAX_NAME_LEN = 16
-MAX_TEXT_LEN = 500
-HISTORY = 200
-CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-# Segundos que se conserva la plaza de alguien que perdió la conexión
-# (pantalla apagada, cambio de red…).
-GRACE_SECONDS = 90
-ROOM_TTL_SECONDS = 6 * 60 * 60
+MAX_USERNAME_LEN = 20
+MIN_USERNAME_LEN = 3
+MIN_PASSWORD_LEN = 6
+MAX_PASSWORD_LEN = 128
+MAX_TEXT_LEN = 2000
+HISTORY_LIMIT = 300
+MAX_CHAT_MESSAGES = 5000
 
-NAME_RE = re.compile(r"[\x00-\x1f\x7f]")
-TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+USERNAME_RE = re.compile(r"^[\w.\-]{3,20}$", re.UNICODE)
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-def clean_name(value: Any, fallback: str) -> str:
-    text = NAME_RE.sub("", str(value or "")).strip()
-    return text[:MAX_NAME_LEN] or fallback
+# --------------------------------------------------------------------------- #
+# Utilidades
+# --------------------------------------------------------------------------- #
+
+
+def clean_username(value: Any) -> str:
+    text = str(value or "").strip()
+    return text[:MAX_USERNAME_LEN]
+
+
+def valid_username(text: str) -> bool:
+    return bool(USERNAME_RE.match(text))
 
 
 def clean_text(value: Any) -> str:
-    text = TEXT_RE.sub("", str(value or "")).replace("\r\n", "\n").strip()
+    text = CONTROL_RE.sub("", str(value or "")).replace("\r\n", "\n").strip()
     return text[:MAX_TEXT_LEN]
 
 
-def clean_code(value: Any) -> str:
-    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())[:5]
+def user_payload(row: Any) -> dict:
+    return {
+        "id": row.id,
+        "username": row.username,
+        "createdAt": row.created_at,
+        "lastSeen": row.last_seen,
+    }
 
 
-def clean_client_id(value: Any) -> str:
-    text = re.sub(r"[^A-Za-z0-9_-]", "", str(value or ""))[:64]
-    return text or f"anon-{uuid.uuid4().hex[:12]}"
+def message_payload(row: Any) -> dict:
+    return {
+        "id": row.id,
+        "chatId": row.chat_id,
+        "fromId": row.sender_id,
+        "text": row.text,
+        "ts": row.created_at,
+        "readAt": row.read_at,
+    }
 
 
-# --------------------------------------------------------------------------- #
-# Modelos
-# --------------------------------------------------------------------------- #
+def find_user(conn, user_id: str):
+    return conn.execute(select(db.users).where(db.users.c.id == user_id)).first()
 
 
-@dataclass
-class Client:
-    id: str
-    ws: Optional[WebSocket] = None
-    name: str = "Invitado"
-    room_code: Optional[str] = None
-    connected: bool = True
-    last_seen: float = field(default_factory=time.time)
-    typing: bool = False
+def find_user_by_name(conn, username: str):
+    return conn.execute(
+        select(db.users).where(db.users.c.username_lower == username.lower())
+    ).first()
 
 
-@dataclass
-class Room:
-    code: str
-    members: List[str] = field(default_factory=list)
-    messages: deque = field(default_factory=lambda: deque(maxlen=HISTORY))
-    created: float = field(default_factory=time.time)
-    last_active: float = field(default_factory=time.time)
-    expire_tasks: Dict[str, asyncio.Task] = field(default_factory=dict)
-
-
-class ChatError(Exception):
-    """Error legible que se devuelve al cliente."""
-
-
-# --------------------------------------------------------------------------- #
-# Gestor del chat
-# --------------------------------------------------------------------------- #
-
-
-class Manager:
-    def __init__(self) -> None:
-        self.clients: Dict[str, Client] = {}
-        self.rooms: Dict[str, Room] = {}
-
-    # -- infraestructura --------------------------------------------------- #
-    @staticmethod
-    async def send(client: Client, payload: dict) -> None:
-        if not client.ws:
-            return
-        try:
-            await client.ws.send_text(json.dumps(payload, ensure_ascii=False))
-        except Exception:
-            pass
-
-    async def send_error(self, client: Client, message: str) -> None:
-        await self.send(client, {"type": "error", "message": message})
-
-    def new_code(self) -> str:
-        for _ in range(80):
-            code = "".join(random.choice(CODE_ALPHABET) for _ in range(5))
-            if code not in self.rooms:
-                return code
-        raise ChatError("No se pudo crear el chat. Inténtalo otra vez.")
-
-    def purge_rooms(self) -> None:
-        now = time.time()
-        for code, room in list(self.rooms.items()):
-            online = any(
-                self.clients.get(m) and self.clients[m].connected for m in room.members
-            )
-            if not online and now - room.last_active > ROOM_TTL_SECONDS:
-                self._drop_room(room)
-
-    def _drop_room(self, room: Room) -> None:
-        for task in room.expire_tasks.values():
-            task.cancel()
-        room.expire_tasks.clear()
-        self.rooms.pop(room.code, None)
-
-    # -- vistas ------------------------------------------------------------ #
-    def room_payload(self, room: Room, viewer_id: str) -> dict:
-        peers = [
-            self.clients[m].name
-            for m in room.members
-            if m != viewer_id and m in self.clients
-        ]
-        peer_online = any(
-            self.clients[m].connected
-            for m in room.members
-            if m != viewer_id and m in self.clients
+def load_session(conn, token: str):
+    if not token:
+        return None
+    return conn.execute(
+        select(db.users)
+        .select_from(
+            db.sessions.join(db.users, db.sessions.c.user_id == db.users.c.id)
         )
-        return {
-            "type": "room",
-            "code": room.code,
-            "messages": list(room.messages),
-            "peers": peers,
-            "peerOnline": peer_online,
-            "maxMembers": 2,
-        }
+        .where(db.sessions.c.token == token)
+    ).first()
 
-    async def send_room(self, room: Room, event: str = "update") -> None:
-        for member_id in list(room.members):
-            member = self.clients.get(member_id)
-            if member and member.connected:
-                payload = self.room_payload(room, member_id)
-                payload["event"] = event
-                await self.send(member, payload)
 
-    async def notify_peer(self, room: Room, client_id: str, connected: bool) -> None:
-        for member_id in list(room.members):
-            if member_id == client_id:
-                continue
-            member = self.clients.get(member_id)
-            if member and member.connected:
-                await self.send(member, {"type": "peer", "connected": connected})
+def peer_id_of(chat: Any, viewer_id: str) -> str:
+    return chat.user_b if chat.user_a == viewer_id else chat.user_a
 
-    # -- conexión ---------------------------------------------------------- #
-    async def hello(self, ws: WebSocket, raw_id: Any, raw_name: Any) -> Client:
-        cid = clean_client_id(raw_id)
-        display = clean_name(raw_name, f"Invitado{random.randint(100, 999)}")
 
-        client = self.clients.get(cid)
-        if client is None:
-            client = Client(id=cid, name=display)
-            self.clients[cid] = client
-        else:
-            old = client.ws
-            if old is not None and old is not ws:
-                try:
-                    await old.close(code=4001)
-                except Exception:
-                    pass
-            client.name = display
+def peer_ids(conn, user_id: str) -> List[str]:
+    rows = conn.execute(
+        select(db.chats.c.user_a, db.chats.c.user_b).where(
+            or_(db.chats.c.user_a == user_id, db.chats.c.user_b == user_id)
+        )
+    ).all()
+    out: List[str] = []
+    for chat in rows:
+        out.append(chat.user_b if chat.user_a == user_id else chat.user_a)
+    return out
 
-        client.ws = ws
-        client.connected = True
-        client.last_seen = time.time()
 
-        await self.send(client, {
-            "type": "welcome",
-            "clientId": cid,
-            "name": client.name,
-            "version": VERSION,
-            "room": client.room_code,
-        })
+def ensure_membership(conn, chat_id: str, user_id: str):
+    chat = conn.execute(select(db.chats).where(db.chats.c.id == chat_id)).first()
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Ese chat no existe.")
+    if user_id not in (chat.user_a, chat.user_b):
+        raise HTTPException(status_code=403, detail="No tienes acceso a ese chat.")
+    return chat
 
-        # Volver a la sala tras una reconexión (pantalla apagada, red móvil…).
-        room = self.rooms.get(client.room_code or "")
-        if room and cid in room.members:
-            task = room.expire_tasks.pop(cid, None)
-            if task:
-                task.cancel()
-            room.last_active = time.time()
-            await self.send_room(room, "resume")
-            await self.notify_peer(room, cid, True)
-        else:
-            client.room_code = None
 
-        return client
+def get_or_create_chat(conn, me: str, other: str):
+    a, b = sorted((me, other))
+    chat = conn.execute(
+        select(db.chats).where(db.chats.c.user_a == a, db.chats.c.user_b == b)
+    ).first()
+    if chat is not None:
+        return chat, False
+    chat_id = db.new_id()
+    now = db.now()
+    conn.execute(
+        db.chats.insert().values(
+            id=chat_id, user_a=a, user_b=b, created_at=now, last_at=now
+        )
+    )
+    chat = conn.execute(select(db.chats).where(db.chats.c.id == chat_id)).one()
+    return chat, True
 
-    def disconnect(self, ws: WebSocket) -> None:
-        client = next((c for c in self.clients.values() if c.ws is ws), None)
-        if client is None or client.ws is not ws:
+
+def chat_summary(conn, chat: Any, viewer_id: str) -> dict:
+    peer_id = peer_id_of(chat, viewer_id)
+    peer = find_user(conn, peer_id)
+    last = conn.execute(
+        select(db.messages)
+        .where(db.messages.c.chat_id == chat.id)
+        .order_by(db.messages.c.created_at.desc(), db.messages.c.id.desc())
+        .limit(1)
+    ).first()
+    unread = conn.execute(
+        select(func.count())
+        .select_from(db.messages)
+        .where(
+            db.messages.c.chat_id == chat.id,
+            db.messages.c.sender_id != viewer_id,
+            db.messages.c.read_at.is_(None),
+        )
+    ).scalar_one()
+    return {
+        "id": chat.id,
+        "peer": {
+            "id": peer.id if peer else peer_id,
+            "username": peer.username if peer else "Desconocido",
+            "online": realtime.is_online(peer.id) if peer else False,
+            "lastSeen": peer.last_seen if peer else None,
+        },
+        "last": None
+        if last is None
+        else {
+            "text": last.text,
+            "ts": last.created_at,
+            "fromMe": last.sender_id == viewer_id,
+            "readAt": last.read_at,
+        },
+        "unread": int(unread),
+        "createdAt": chat.created_at,
+        "lastAt": chat.last_at,
+    }
+
+
+def chat_summaries(conn, user_id: str) -> List[dict]:
+    chats = conn.execute(
+        select(db.chats)
+        .where(or_(db.chats.c.user_a == user_id, db.chats.c.user_b == user_id))
+        .order_by(db.chats.c.last_at.desc())
+    ).all()
+    return [chat_summary(conn, chat, user_id) for chat in chats]
+
+
+def mark_chat_read(conn, chat_id: str, user_id: str) -> tuple[int, float]:
+    at = db.now()
+    result = conn.execute(
+        update(db.messages)
+        .where(
+            db.messages.c.chat_id == chat_id,
+            db.messages.c.sender_id != user_id,
+            db.messages.c.read_at.is_(None),
+        )
+        .values(read_at=at)
+    )
+    return int(result.rowcount or 0), at
+
+
+def user_online_ids(user_id: str, conn) -> List[str]:
+    return [uid for uid in peer_ids(conn, user_id) if realtime.is_online(uid)]
+
+
+# --------------------------------------------------------------------------- #
+# Presencia y WebSocket
+# --------------------------------------------------------------------------- #
+
+
+class Realtime:
+    """Sockets abiertos por usuario (varias pestañas o dispositivos)."""
+
+    def __init__(self) -> None:
+        self.sockets: Dict[str, Set[WebSocket]] = {}
+
+    def add(self, user_id: str, ws: WebSocket) -> None:
+        self.sockets.setdefault(user_id, set()).add(ws)
+
+    def remove(self, user_id: str, ws: WebSocket) -> None:
+        group = self.sockets.get(user_id)
+        if not group:
             return
-        client.ws = None
-        client.connected = False
-        client.last_seen = time.time()
-        client.typing = False
+        group.discard(ws)
+        if not group:
+            self.sockets.pop(user_id, None)
 
-        room = self.rooms.get(client.room_code or "")
-        if room and client.id in room.members:
-            room.last_active = time.time()
-            asyncio.create_task(self.notify_peer(room, client.id, False))
-            asyncio.create_task(self._expire_member(room.code, client.id))
+    def is_online(self, user_id: str) -> bool:
+        return bool(self.sockets.get(user_id))
 
-    async def _expire_member(self, code: str, client_id: str) -> None:
-        """Tras la gracia, libera la plaza y avisa al otro."""
-        try:
-            await asyncio.sleep(GRACE_SECONDS)
-        except asyncio.CancelledError:
-            return
-        room = self.rooms.get(code)
-        if room is None or client_id not in room.members:
-            return
-        client = self.clients.get(client_id)
-        if client and client.connected:
-            return
-        room.members.remove(client_id)
-        room.expire_tasks.pop(client_id, None)
-        if client:
-            client.room_code = None
-        if not room.members:
-            self._drop_room(room)
-            return
-        room.last_active = time.time()
-        await self.send_room(room, "peer_left")
+    async def send(self, user_id: str, payload: dict) -> None:
+        text = json.dumps(payload, ensure_ascii=False)
+        for ws in list(self.sockets.get(user_id, ())):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                pass
 
-    # -- acciones ---------------------------------------------------------- #
-    async def create_room(self, client: Client) -> None:
-        self.purge_rooms()
-        await self.leave_room(client, notify=False)
-        code = self.new_code()
-        room = Room(code=code, members=[client.id])
-        self.rooms[code] = room
-        client.room_code = code
-        await self.send_room(room, "created")
-
-    async def join_room(self, client: Client, raw_code: Any) -> None:
-        code = clean_code(raw_code)
-        if len(code) != 5:
-            raise ChatError("El código debe tener 5 caracteres.")
-        self.purge_rooms()
-        room = self.rooms.get(code)
-        if room is None:
-            raise ChatError("Ese chat no existe o ya caducó. Pide un código nuevo.")
-        if client.id not in room.members:
-            if len(room.members) >= 2:
-                raise ChatError("Ese chat ya tiene dos personas.")
-            await self.leave_room(client, notify=False)
-            room.members.append(client.id)
-        client.room_code = code
-        room.last_active = time.time()
-        task = room.expire_tasks.pop(client.id, None)
-        if task:
-            task.cancel()
-        await self.send_room(room, "joined")
-        await self.notify_peer(room, client.id, True)
-
-    async def leave_room(self, client: Client, notify: bool = True) -> None:
-        code = client.room_code
-        client.room_code = None
-        client.typing = False
-        room = self.rooms.get(code or "")
-        if room is None:
-            if notify:
-                await self.send(client, {"type": "left"})
-            return
-        if client.id in room.members:
-            room.members.remove(client.id)
-        task = room.expire_tasks.pop(client.id, None)
-        if task:
-            task.cancel()
-        if notify:
-            await self.send(client, {"type": "left"})
-        if not room.members:
-            self._drop_room(room)
-        else:
-            room.last_active = time.time()
-            await self.send_room(room, "peer_left")
-
-    async def send_message(self, client: Client, raw_text: Any) -> None:
-        room = self.rooms.get(client.room_code or "")
-        if room is None or client.id not in room.members:
-            raise ChatError("No estás dentro de un chat.")
-        text = clean_text(raw_text)
-        if not text:
-            return
-        message = {
-            "id": uuid.uuid4().hex[:12],
-            "fromId": client.id,
-            "from": client.name,
-            "text": text,
-            "ts": time.time(),
-        }
-        room.messages.append(message)
-        room.last_active = time.time()
-        client.typing = False
-        for member_id in list(room.members):
-            member = self.clients.get(member_id)
-            if member and member.connected:
-                await self.send(member, {"type": "message", "message": message})
-
-    async def set_typing(self, client: Client, value: Any) -> None:
-        room = self.rooms.get(client.room_code or "")
-        if room is None or client.id not in room.members:
-            return
-        typing = bool(value)
-        if typing == client.typing:
-            return
-        client.typing = typing
-        for member_id in list(room.members):
-            if member_id == client.id:
-                continue
-            member = self.clients.get(member_id)
-            if member and member.connected:
-                await self.send(member, {
-                    "type": "typing",
-                    "name": client.name,
-                    "typing": typing,
-                })
+    async def broadcast(self, user_ids: Iterable[str], payload: dict) -> None:
+        for uid in set(user_ids):
+            await self.send(uid, payload)
 
 
-manager = Manager()
+realtime = Realtime()
+
+
+# --------------------------------------------------------------------------- #
+# Modelos de entrada
+# --------------------------------------------------------------------------- #
+
+
+class Credentials(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+class NewChatBody(BaseModel):
+    username: str = ""
 
 
 # --------------------------------------------------------------------------- #
 # App
 # --------------------------------------------------------------------------- #
 
-app = FastAPI(title="MovilChat", version=VERSION, docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="MovilChat", version=VERSION, docs_url=None, redoc_url=None, lifespan=lifespan)
 
 # La app Android carga desde https://localhost y habla con este servidor.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -376,6 +301,25 @@ def base_url_for(request: Request) -> str:
     proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
     host = request.headers.get("x-forwarded-host") or request.url.netloc
     return f"{proto}://{host}"
+
+
+def token_from_request(request: Request) -> str:
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return ""
+
+
+def require_user(request: Request):
+    token = token_from_request(request)
+    with db.engine.begin() as conn:
+        user = load_session(conn, token)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Tu sesión caducó. Vuelve a entrar.")
+    return user
+
+
+# ------------------------------- archivos ---------------------------------- #
 
 
 @app.get("/")
@@ -411,6 +355,193 @@ async def favicon() -> FileResponse:
     return FileResponse(STATIC_DIR / "icons" / "favicon-32.png", media_type="image/png")
 
 
+# --------------------------------- cuenta ---------------------------------- #
+
+
+@app.post("/api/register")
+def api_register(body: Credentials) -> dict:
+    username = clean_username(body.username)
+    password = body.password or ""
+    if not valid_username(username):
+        raise HTTPException(
+            status_code=400,
+            detail="El usuario debe tener entre 3 y 20 caracteres (letras, números, punto, guion o _).",
+        )
+    if len(password) < MIN_PASSWORD_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"La contraseña debe tener al menos {MIN_PASSWORD_LEN} caracteres.",
+        )
+    if len(password) > MAX_PASSWORD_LEN:
+        raise HTTPException(status_code=400, detail="La contraseña es demasiado larga.")
+
+    now = db.now()
+    uid = db.new_id()
+    token = security.new_token()
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(
+                db.users.insert().values(
+                    id=uid,
+                    username=username,
+                    username_lower=username.lower(),
+                    password=security.hash_password(password),
+                    created_at=now,
+                    last_seen=now,
+                )
+            )
+            conn.execute(
+                db.sessions.insert().values(token=token, user_id=uid, created_at=now)
+            )
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="Ese usuario ya existe. Elige otro.")
+
+    return {
+        "token": token,
+        "user": {"id": uid, "username": username, "createdAt": now, "lastSeen": now},
+    }
+
+
+@app.post("/api/login")
+def api_login(body: Credentials) -> dict:
+    username = clean_username(body.username)
+    password = body.password or ""
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Escribe tu usuario y tu contraseña.")
+
+    with db.engine.begin() as conn:
+        user = find_user_by_name(conn, username)
+        if user is None or not security.verify_password(password, user.password):
+            raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
+        token = security.new_token()
+        conn.execute(
+            db.sessions.insert().values(token=token, user_id=user.id, created_at=db.now())
+        )
+        conn.execute(
+            update(db.users).where(db.users.c.id == user.id).values(last_seen=db.now())
+        )
+        user = find_user(conn, user.id)
+
+    return {"token": token, "user": user_payload(user)}
+
+
+@app.post("/api/logout")
+def api_logout(request: Request) -> dict:
+    token = token_from_request(request)
+    if token:
+        with db.engine.begin() as conn:
+            conn.execute(delete(db.sessions).where(db.sessions.c.token == token))
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def api_me(request: Request) -> dict:
+    return {"user": user_payload(require_user(request))}
+
+
+# --------------------------------- usuarios -------------------------------- #
+
+
+@app.get("/api/users")
+def api_users(request: Request, q: str = "") -> dict:
+    me = require_user(request)
+    query = clean_username(q)
+    if len(query) < 2:
+        return {"users": []}
+    like = f"%{query.lower()}%"
+    with db.engine.begin() as conn:
+        rows = conn.execute(
+            select(db.users)
+            .where(
+                db.users.c.id != me.id,
+                db.users.c.username_lower.like(like),
+            )
+            .order_by(db.users.c.username_lower)
+            .limit(20)
+        ).all()
+        users = [
+            {
+                "id": row.id,
+                "username": row.username,
+                "online": realtime.is_online(row.id),
+                "lastSeen": row.last_seen,
+            }
+            for row in rows
+        ]
+    return {"users": users}
+
+
+# ---------------------------------- chats ---------------------------------- #
+
+
+@app.get("/api/chats")
+def api_chats(request: Request) -> dict:
+    me = require_user(request)
+    with db.engine.begin() as conn:
+        return {"chats": chat_summaries(conn, me.id)}
+
+
+@app.post("/api/chats")
+async def api_open_chat(request: Request, body: NewChatBody) -> dict:
+    me = require_user(request)
+    username = clean_username(body.username)
+    if not username:
+        raise HTTPException(status_code=400, detail="Escribe el usuario de la otra persona.")
+
+    with db.engine.begin() as conn:
+        other = find_user_by_name(conn, username)
+        if other is None:
+            raise HTTPException(status_code=404, detail="Ese usuario no existe.")
+        if other.id == me.id:
+            raise HTTPException(status_code=400, detail="No puedes abrir un chat contigo.")
+        chat, created = get_or_create_chat(conn, me.id, other.id)
+        summary = chat_summary(conn, chat, me.id)
+        peer_summary = chat_summary(conn, chat, other.id) if created else None
+
+    if created and peer_summary:
+        await realtime.send(other.id, {"type": "chat", "chat": peer_summary})
+
+    return {"chat": summary}
+
+
+@app.get("/api/chats/{chat_id}/messages")
+def api_messages(request: Request, chat_id: str) -> dict:
+    me = require_user(request)
+    with db.engine.begin() as conn:
+        chat = ensure_membership(conn, chat_id, me.id)
+        rows = conn.execute(
+            select(db.messages)
+            .where(db.messages.c.chat_id == chat_id)
+            .order_by(db.messages.c.created_at.desc(), db.messages.c.id.desc())
+            .limit(HISTORY_LIMIT)
+        ).all()
+        rows = list(reversed(rows))
+        summary = chat_summary(conn, chat, me.id)
+    return {
+        "chat": summary,
+        "messages": [message_payload(row) for row in rows],
+    }
+
+
+@app.post("/api/chats/{chat_id}/read")
+async def api_read(request: Request, chat_id: str) -> dict:
+    me = require_user(request)
+    with db.engine.begin() as conn:
+        ensure_membership(conn, chat_id, me.id)
+        count, at = mark_chat_read(conn, chat_id, me.id)
+        chat = conn.execute(select(db.chats).where(db.chats.c.id == chat_id)).one()
+        notify = peer_id_of(chat, me.id)
+    if count:
+        await realtime.send(
+            notify,
+            {"type": "read", "chatId": chat_id, "userId": me.id, "at": at},
+        )
+    return {"ok": True, "at": at, "count": count}
+
+
+# ---------------------------------- salud ---------------------------------- #
+
+
 @app.get("/api/config")
 async def api_config(request: Request) -> dict:
     primary = base_url_for(request)
@@ -426,9 +557,15 @@ async def api_config(request: Request) -> dict:
 
 @app.get("/api/stats")
 async def api_stats() -> dict:
+    with db.engine.begin() as conn:
+        users = conn.execute(select(func.count()).select_from(db.users)).scalar_one()
+        chats = conn.execute(select(func.count()).select_from(db.chats)).scalar_one()
+        messages = conn.execute(select(func.count()).select_from(db.messages)).scalar_one()
     return {
-        "players": sum(1 for c in manager.clients.values() if c.connected),
-        "rooms": len(manager.rooms),
+        "online": len(realtime.sockets),
+        "users": int(users),
+        "chats": int(chats),
+        "messages": int(messages),
     }
 
 
@@ -437,10 +574,62 @@ async def healthz() -> dict:
     return {"status": "ok", "version": VERSION}
 
 
+# -------------------------------- WebSocket -------------------------------- #
+
+
+async def deliver_message(conn, chat: Any, sender_id: str, text: str) -> dict:
+    now = db.now()
+    message_id = db.new_id()
+    conn.execute(
+        db.messages.insert().values(
+            id=message_id,
+            chat_id=chat.id,
+            sender_id=sender_id,
+            text=text,
+            created_at=now,
+            read_at=None,
+        )
+    )
+    conn.execute(update(db.chats).where(db.chats.c.id == chat.id).values(last_at=now))
+    row = conn.execute(select(db.messages).where(db.messages.c.id == message_id)).one()
+    return message_payload(row)
+
+
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket) -> None:
+async def websocket_endpoint(websocket: WebSocket, token: str = "") -> None:
+    with db.engine.begin() as conn:
+        user = load_session(conn, token)
+
+    if user is None:
+        await websocket.close(code=4401)
+        return
+
     await websocket.accept()
-    client: Optional[Client] = None
+    uid = user.id
+    first_connection = not realtime.is_online(uid)
+    realtime.add(uid, websocket)
+
+    with db.engine.begin() as conn:
+        conn.execute(update(db.users).where(db.users.c.id == uid).values(last_seen=db.now()))
+        online = user_online_ids(uid, conn)
+
+    await realtime.send(
+        uid,
+        {
+            "type": "ready",
+            "user": user_payload(user),
+            "online": online,
+        },
+    )
+
+    if first_connection:
+        with db.engine.begin() as conn:
+            peers = peer_ids(conn, uid)
+        await realtime.broadcast(
+            peers,
+            {"type": "presence", "userId": uid, "online": True, "lastSeen": db.now()},
+        )
+
     try:
         while True:
             raw = await websocket.receive_text()
@@ -453,48 +642,90 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             kind = data.get("type")
             try:
-                if kind == "hello":
-                    client = await manager.hello(
-                        websocket, data.get("clientId"), data.get("name")
-                    )
-                    continue
-                if client is None:
-                    await websocket.send_text(json.dumps({
-                        "type": "error",
-                        "message": "Primero debes enviar hello.",
-                    }))
+                if kind == "ping":
+                    await realtime.send(uid, {"type": "pong", "t": data.get("t")})
                     continue
 
-                if kind == "ping":
-                    await manager.send(client, {"type": "pong", "t": data.get("t")})
-                elif kind == "create":
-                    await manager.create_room(client)
-                elif kind == "join":
-                    await manager.join_room(client, data.get("code"))
-                elif kind == "send":
-                    await manager.send_message(client, data.get("text"))
+                if kind == "send":
+                    chat_id = str(data.get("chatId") or "")
+                    text = clean_text(data.get("text"))
+                    if not text:
+                        continue
+                    with db.engine.begin() as conn:
+                        chat = ensure_membership(conn, chat_id, uid)
+                        message = await deliver_message(conn, chat, uid, text)
+                        recipients = [chat.user_a, chat.user_b]
+                        payloads = {
+                            recipient: chat_summary(conn, chat, recipient)
+                            for recipient in recipients
+                        }
+                    for recipient in recipients:
+                        await realtime.send(
+                            recipient,
+                            {
+                                "type": "message",
+                                "message": message,
+                                "chat": payloads[recipient],
+                            },
+                        )
+
                 elif kind == "typing":
-                    await manager.set_typing(client, data.get("typing"))
-                elif kind == "leave":
-                    await manager.leave_room(client)
-                elif kind == "set_name":
-                    client.name = clean_name(data.get("name"), client.name)
-                    room = manager.rooms.get(client.room_code or "")
-                    if room:
-                        await manager.send_room(room, "names")
-                    await manager.send(client, {"type": "name_updated", "name": client.name})
-                else:
-                    await manager.send_error(client, "Acción desconocida.")
-            except ChatError as exc:
-                await manager.send_error(client, str(exc))
+                    chat_id = str(data.get("chatId") or "")
+                    with db.engine.begin() as conn:
+                        chat = ensure_membership(conn, chat_id, uid)
+                        other = peer_id_of(chat, uid)
+                    await realtime.send(
+                        other,
+                        {
+                            "type": "typing",
+                            "chatId": chat_id,
+                            "fromId": uid,
+                            "typing": bool(data.get("typing")),
+                        },
+                    )
+
+                elif kind == "read":
+                    chat_id = str(data.get("chatId") or "")
+                    with db.engine.begin() as conn:
+                        chat = ensure_membership(conn, chat_id, uid)
+                        count, at = mark_chat_read(conn, chat_id, uid)
+                        other = peer_id_of(chat, uid)
+                    if count:
+                        await realtime.send(
+                            other,
+                            {"type": "read", "chatId": chat_id, "userId": uid, "at": at},
+                        )
+                        await realtime.send(
+                            uid,
+                            {"type": "read_ack", "chatId": chat_id, "at": at},
+                        )
+
+            except HTTPException as exc:
+                await realtime.send(
+                    uid, {"type": "error", "message": str(exc.detail)}
+                )
             except Exception:
-                await manager.send_error(client, "No se pudo completar la acción.")
+                await realtime.send(
+                    uid, {"type": "error", "message": "No se pudo completar la acción."}
+                )
+
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        manager.disconnect(websocket)
+        realtime.remove(uid, websocket)
+        if not realtime.is_online(uid):
+            left_at = db.now()
+            with db.engine.begin() as conn:
+                conn.execute(
+                    update(db.users).where(db.users.c.id == uid).values(last_seen=left_at)
+                )
+                peers = peer_ids(conn, uid)
+            await realtime.broadcast(
+                peers,
+                {"type": "presence", "userId": uid, "online": False, "lastSeen": left_at},
+            )
 
 
 if __name__ == "__main__":

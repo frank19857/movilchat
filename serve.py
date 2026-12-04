@@ -56,13 +56,13 @@ def main() -> None:
 
     print()
     print("=" * 58)
-    print("  MovilChat - Chat privado por codigo")
+    print("  MovilChat - Chat privado con usuario y contrasena")
     print("=" * 58)
     print(f"  Local:  {local}")
     print(f"  Red:    {network}")
     print()
     print("  Abre la URL en el movil (misma wifi) o escanea el QR.")
-    print("  Comparte el codigo de 5 caracteres para chatear.")
+    print("  Crea una cuenta y comparte tu usuario para chatear.")
     print()
 
     if not args.no_qr:

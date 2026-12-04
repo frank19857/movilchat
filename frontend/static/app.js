@@ -1,39 +1,79 @@
 /* MovilChat · cliente web + app Android (Capacitor)
-   WebSocket + salas privadas por código */
+   Cuentas con usuario y contraseña, chats privados y WebSocket. */
 (() => {
   "use strict";
 
   const NATIVE = !!window.__MC_APP__;
   const SERVER_KEY = "movilchat.server";
-  // mobile/build-www.mjs puede reemplazar esta línea con la URL pública.
+  const TOKEN_KEY = "movilchat.token";
+  // mobile/build-www.mjs reemplaza esta línea con la URL pública.
   const DEFAULT_SERVER = "";
 
-  const LS = {
-    id: "movilchat.clientId",
-    name: "movilchat.name",
-    room: "movilchat.room",
-  };
+  const AV_COLORS = [
+    "#6a7175", "#007a63", "#7c5cff", "#b5523b",
+    "#2f6fb5", "#a33f67", "#8a6d1f", "#3f7d6f",
+  ];
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-  function makeId() {
-    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-    return "mc-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  const state = {
+    server: NATIVE ? (localStorage.getItem(SERVER_KEY) || normalizeServer(DEFAULT_SERVER) || "") : "",
+    token: localStorage.getItem(TOKEN_KEY) || "",
+    me: null,
+    chats: [],
+    chatsLoaded: false,
+    online: new Set(),
+    activeId: null,
+    messages: new Map(),
+    loaded: new Set(),
+    authMode: "login",
+    authBusy: false,
+    ws: null,
+    connected: false,
+    connecting: false,
+    manualClose: false,
+    replaced: false,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    heartbeat: null,
+    typing: null,
+    typingTimer: null,
+    typingStop: null,
+    lastTypingSent: 0,
+    userSearchTimer: null,
+    pendingUser: "",
+  };
+
+  const el = {};
+
+  function cacheElements() {
+    const ids = [
+      "view-auth", "view-app",
+      "auth-form", "auth-username", "auth-password", "auth-confirm",
+      "confirm-box", "auth-error", "auth-submit", "btn-eye",
+      "btn-server", "server-label",
+      "me-avatar", "me-name", "btn-new", "btn-menu", "menu",
+      "btn-copy-user", "btn-logout",
+      "search-chats", "chat-list", "side-empty", "btn-empty-new",
+      "conn", "conn-text",
+      "pane-empty", "btn-pane-new", "chat-view",
+      "btn-back", "chat-avatar", "chat-name", "chat-status", "btn-chat-info",
+      "messages", "composer", "message-input", "btn-send", "toasts",
+      "modal-new", "user-query", "new-error", "user-results",
+      "results-hint", "my-username", "btn-copy-my-user",
+      "modal-info", "info-avatar", "info-name", "info-username",
+      "info-status", "btn-copy-peer", "btn-share-peer", "info-peer-name",
+      "modal-server", "server-url", "server-error", "btn-save-server",
+    ];
+    ids.forEach((id) => {
+      el[id.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = document.getElementById(id);
+    });
   }
 
-  // -- servidor (solo app nativa) ---------------------------------------- //
-  function serverBase() {
-    return NATIVE ? state.server : "";
-  }
-
-  function apiUrl(path) {
-    return serverBase() + path;
-  }
-
-  function publicBase() {
-    return serverBase() || location.origin;
-  }
+  // --------------------------------------------------------------------- //
+  // Utilidades
+  // --------------------------------------------------------------------- //
 
   function normalizeServer(value) {
     let text = String(value || "").trim();
@@ -52,78 +92,71 @@
     }
   }
 
+  function baseUrl() {
+    return NATIVE ? state.server : "";
+  }
+
+  function publicBase() {
+    return baseUrl() || location.origin;
+  }
+
   function socketUrl() {
+    if (!state.token) return null;
+    const token = encodeURIComponent(state.token);
     if (NATIVE) {
       if (!state.server) return null;
       try {
         const url = new URL(state.server);
-        return `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}/ws`;
+        return `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}/ws?token=${token}`;
       } catch (_) {
         return null;
       }
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${location.host}/ws`;
+    return `${proto}//${location.host}/ws?token=${token}`;
   }
 
-  // --------------------------------------------------------------------- //
-  // Estado
-  // --------------------------------------------------------------------- //
-
-  const state = {
-    server: NATIVE ? (localStorage.getItem(SERVER_KEY) || normalizeServer(DEFAULT_SERVER) || "") : "",
-    clientId: localStorage.getItem(LS.id) || makeId(),
-    name: localStorage.getItem(LS.name) || "",
-    ws: null,
-    connected: false,
-    connecting: false,
-    manualClose: false,
-    replaced: false,
-    reconnectAttempt: 0,
-    reconnectTimer: null,
-    heartbeat: null,
-    screen: "home",
-    room: null,
-    lastRoom: localStorage.getItem(LS.room) || "",
-    pendingCode: null,
-    pendingCreate: false,
-    unread: 0,
-    typingHide: null,
-    lastTypingSent: 0,
-    typingStop: null,
-    baseTitle: document.title,
-  };
-
-  localStorage.setItem(LS.id, state.clientId);
-  if (!state.name) {
-    state.name = `Invitado ${Math.floor(100 + Math.random() * 900)}`;
-    localStorage.setItem(LS.name, state.name);
+  function initials(name) {
+    const parts = String(name || "").trim().split(/[\s_.-]+/).filter(Boolean);
+    if (!parts.length) return "?";
+    return ((parts[0][0] || "") + (parts[1] ? parts[1][0] : "")).toUpperCase();
   }
 
-  const el = {};
-
-  function cacheElements() {
-    const ids = [
-      "screen-home", "screen-room",
-      "conn", "conn-dot", "conn-text",
-      "input-name", "btn-create", "btn-open-join", "btn-recent", "recent-code",
-      "app-version",
-      "room-code", "btn-back", "btn-copy-code", "btn-share",
-      "peer-line", "peer-dot", "peer-text",
-      "thread", "typing", "compose", "input-text", "btn-send",
-      "toasts",
-      "modal-join", "join-code", "join-error", "btn-do-join",
-      "btn-server", "server-label",
-      "modal-server", "server-url", "server-error", "btn-save-server",
-    ];
-    ids.forEach((id) => {
-      el[id.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = document.getElementById(id);
-    });
+  function colorFor(name) {
+    const text = String(name || "");
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      hash = (hash * 31 + text.charCodeAt(i)) | 0;
+    }
+    return AV_COLORS[Math.abs(hash) % AV_COLORS.length];
   }
 
-  // --------------------------------------------------------------------- //
-  // Utilidades
-  // --------------------------------------------------------------------- //
+  function paintAvatar(node, name) {
+    if (!node) return;
+    node.textContent = initials(name);
+    node.style.setProperty("--av", colorFor(name));
+  }
+
+  function avatarWithPresence(name, online) {
+    const wrap = document.createElement("span");
+    wrap.className = "avatar-wrap";
+    const avatar = document.createElement("span");
+    avatar.className = "avatar";
+    paintAvatar(avatar, name);
+    const dot = document.createElement("i");
+    dot.className = "presence" + (online ? "" : " off");
+    wrap.append(avatar, dot);
+    return wrap;
+  }
+
+  function icon(id, cls) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "ic" + (cls ? ` ${cls}` : ""));
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", id);
+    svg.appendChild(use);
+    return svg;
+  }
 
   function toast(message, kind = "") {
     const node = document.createElement("div");
@@ -135,7 +168,7 @@
       node.style.opacity = "0";
       node.style.transition = "opacity .2s";
       setTimeout(() => node.remove(), 220);
-    }, 2600);
+    }, 2800);
   }
 
   function vibrate(pattern) {
@@ -175,9 +208,73 @@
     }
   }
 
+  function sameDay(a, b) {
+    return a.getFullYear() === b.getFullYear()
+      && a.getMonth() === b.getMonth()
+      && a.getDate() === b.getDate();
+  }
+
+  function dayLabel(ts) {
+    const date = new Date(ts * 1000);
+    const today = new Date();
+    const yesterday = new Date();
+    yesterday.setDate(today.getDate() - 1);
+    if (sameDay(date, today)) return "Hoy";
+    if (sameDay(date, yesterday)) return "Ayer";
+    return date.toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "numeric" });
+  }
+
+  function listTime(ts) {
+    if (!ts) return "";
+    const date = new Date(ts * 1000);
+    const today = new Date();
+    const yesterday = new Date();
+    yesterday.setDate(today.getDate() - 1);
+    if (sameDay(date, today)) return timeLabel(ts);
+    if (sameDay(date, yesterday)) return "Ayer";
+    const weekAgo = new Date();
+    weekAgo.setDate(today.getDate() - 6);
+    if (date >= weekAgo) {
+      return date.toLocaleDateString("es", { weekday: "short" }).replace(".", "");
+    }
+    return date.toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "2-digit" });
+  }
+
+  function lastSeenLabel(ts) {
+    if (!ts) return "desconectado";
+    const date = new Date(ts * 1000);
+    const now = new Date();
+    if (sameDay(date, now)) {
+      return `hoy a las ${timeLabel(ts)}`;
+    }
+    const yesterday = new Date();
+    yesterday.setDate(now.getDate() - 1);
+    if (sameDay(date, yesterday)) {
+      return `ayer a las ${timeLabel(ts)}`;
+    }
+    return `el ${date.toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "numeric" })}`;
+  }
+
+  function findChat(chatId) {
+    return state.chats.find((chat) => chat.id === chatId) || null;
+  }
+
+  function activeChat() {
+    return state.activeId ? findChat(state.activeId) : null;
+  }
+
+  function sortChats() {
+    state.chats.sort((a, b) => (b.lastAt || b.createdAt || 0) - (a.lastAt || a.createdAt || 0));
+  }
+
+  function updateTitle() {
+    const unread = state.chats.reduce((total, chat) => total + (chat.unread || 0), 0);
+    document.title = unread ? `(${unread}) MovilChat` : "MovilChat · Chat privado";
+  }
+
   function setConn(status) {
     state.connected = status === "online";
-    el.conn.className = "conn " +
+    el.conn.className = "conn-bar " +
       (status === "online" ? "on" :
        status === "unset" || status === "replaced" ? "off" : "wait");
     el.connText.textContent =
@@ -187,48 +284,46 @@
       status === "offline" ? "Sin conexión" : "Conectando…";
   }
 
-  function showScreen(name) {
-    state.screen = name;
-    el.screenHome.classList.toggle("active", name === "home");
-    el.screenRoom.classList.toggle("active", name === "room");
-    if (name === "home") {
-      updateRecent();
-      if (state.unread) clearUnread();
-    } else {
-      requestAnimationFrame(() => el.inputText.focus({ preventScroll: true }));
+  // --------------------------------------------------------------------- //
+  // API
+  // --------------------------------------------------------------------- //
+
+  async function api(path, options = {}) {
+    const headers = { Accept: "application/json" };
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    let body;
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(options.body);
     }
-  }
-
-  function updateRecent() {
-    const code = state.lastRoom;
-    el.btnRecent.hidden = !code || !!state.room;
-    if (code) el.recentCode.textContent = code;
-  }
-
-  function clearUnread() {
-    state.unread = 0;
-    document.title = state.baseTitle;
+    let response;
+    try {
+      response = await fetch(baseUrl() + path, {
+        method: options.method || "GET",
+        headers,
+        body,
+      });
+    } catch (_) {
+      throw new Error("No hay conexión con el servidor.");
+    }
+    let data = null;
+    try { data = await response.json(); } catch (_) { /* sin cuerpo */ }
+    if (!response.ok) {
+      if (response.status === 401 && state.token) {
+        logoutLocal("Tu sesión caducó. Vuelve a entrar.");
+      }
+      const message = (data && (data.detail || data.message)) || "No se pudo completar la acción.";
+      throw new Error(message);
+    }
+    return data;
   }
 
   // --------------------------------------------------------------------- //
   // WebSocket
   // --------------------------------------------------------------------- //
 
-  function send(payload) {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      toast("Sin conexión. Espera un momento…", "error");
-      return false;
-    }
-    try {
-      state.ws.send(JSON.stringify(payload));
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   function connect() {
-    if (state.connecting || state.replaced) return;
+    if (!state.token || state.connecting || state.replaced) return;
     const url = socketUrl();
     if (!url) {
       setConn("unset");
@@ -252,28 +347,23 @@
     ws.addEventListener("open", () => {
       state.connecting = false;
       state.reconnectAttempt = 0;
-      ws.send(JSON.stringify({
-        type: "hello",
-        clientId: state.clientId,
-        name: state.name,
-      }));
       startHeartbeat();
     });
 
     ws.addEventListener("message", (event) => {
       let data;
       try { data = JSON.parse(event.data); } catch (_) { return; }
-      if (data && typeof data === "object") handleMessage(data);
+      if (data && typeof data === "object") handleEvent(data);
     });
 
     ws.addEventListener("close", (event) => {
       state.connecting = false;
       stopHeartbeat();
+      state.ws = null;
       if (state.manualClose) return;
-      if (event.code === 4001) {
+      if (event.code === 4401) {
         state.replaced = true;
-        setConn("replaced");
-        toast("Abriste MovilChat en otra pestaña", "error");
+        logoutLocal("Tu sesión caducó. Vuelve a entrar.");
         return;
       }
       setConn("offline");
@@ -286,10 +376,10 @@
   }
 
   function scheduleReconnect() {
-    if (state.manualClose || state.replaced) return;
+    if (state.manualClose || state.replaced || !state.token) return;
     if (NATIVE && !state.server) return;
     clearTimeout(state.reconnectTimer);
-    const base = Math.min(800 * 2 ** state.reconnectAttempt, 10000);
+    const base = Math.min(800 * 2 ** state.reconnectAttempt, 12000);
     const delay = base + Math.floor(Math.random() * 350);
     state.reconnectAttempt += 1;
     state.reconnectTimer = setTimeout(connect, delay);
@@ -298,7 +388,7 @@
   function startHeartbeat() {
     stopHeartbeat();
     state.heartbeat = setInterval(() => {
-      send({ type: "ping", t: Date.now() });
+      sendWS({ type: "ping", t: Date.now() });
     }, 20000);
   }
 
@@ -307,331 +397,824 @@
     state.heartbeat = null;
   }
 
-  // --------------------------------------------------------------------- //
-  // Mensajes del servidor
-  // --------------------------------------------------------------------- //
+  function closeSocket() {
+    state.manualClose = true;
+    stopHeartbeat();
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) { /* noop */ }
+    }
+    state.ws = null;
+    state.connected = false;
+    state.connecting = false;
+  }
 
-  function handleMessage(msg) {
+  function sendWS(payload) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      state.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function handleEvent(msg) {
     switch (msg.type) {
-      case "welcome":
-        if (msg.clientId && msg.clientId !== state.clientId) {
-          state.clientId = msg.clientId;
-          localStorage.setItem(LS.id, state.clientId);
+      case "ready":
+        state.replaced = false;
+        state.connected = true;
+        if (msg.user) {
+          state.me = msg.user;
+          renderMe();
         }
-        if (msg.version) el.appVersion.textContent = msg.version;
-        if (msg.name && !localStorage.getItem(LS.name)) {
-          state.name = msg.name;
-          el.inputName.value = msg.name;
-        }
+        state.online = new Set(Array.isArray(msg.online) ? msg.online : []);
         setConn("online");
-        if (state.room && !msg.room) {
-          state.room = null;
-          clearTyping();
-          showScreen("home");
-          updateRecent();
-          toast("La sala se cerró por inactividad", "error");
+        loadChats();
+        if (state.activeId) {
+          state.loaded.delete(state.activeId);
+          loadMessages(state.activeId);
         }
-        if (state.pendingCode) {
-          const code = state.pendingCode;
-          state.pendingCode = null;
-          joinRoom(code, true);
-        } else if (state.pendingCreate) {
-          state.pendingCreate = false;
-          createRoom();
-        }
-        break;
-
-      case "room":
-        applyRoom(msg);
         break;
 
       case "message":
-        onMessage(msg.message);
+        onIncoming(msg.message, msg.chat);
         break;
 
-      case "typing":
-        showTyping(msg.name, msg.typing);
-        break;
-
-      case "peer":
-        if (state.room) {
-          state.room.peerOnline = !!msg.connected;
-          renderPeer();
-          renderThread();
-          toast(
-            msg.connected ? "Tu amigo se conectó" : "Tu amigo se desconectó",
-            msg.connected ? "success" : "error"
-          );
+      case "chat":
+        if (msg.chat) {
+          upsertChat(msg.chat);
+          renderChatList();
         }
         break;
 
-      case "left":
-        state.room = null;
-        showScreen("home");
-        updateRecent();
+      case "typing":
+        onTyping(msg);
         break;
 
-      case "name_updated":
+      case "read":
+        onRead(msg);
         break;
 
-      case "pong":
+      case "presence":
+        onPresence(msg);
         break;
 
       case "error":
         toast(msg.message || "Ocurrió un error", "error");
-        if (!el.modalJoin.hidden) {
-          el.joinError.textContent = msg.message || "No se pudo entrar.";
-          el.joinError.hidden = false;
-          el.btnDoJoin.disabled = false;
-        }
         break;
 
+      case "pong":
+      case "read_ack":
       default:
         break;
     }
   }
 
-  function applyRoom(msg) {
-    el.modalJoin.hidden = true;
-    el.btnDoJoin.disabled = false;
-    el.joinError.hidden = true;
-    const previous = state.room && state.room.code === msg.code ? state.room : null;
-    state.room = {
-      code: msg.code,
-      messages: Array.isArray(msg.messages) ? msg.messages.slice() : [],
-      peers: Array.isArray(msg.peers) ? msg.peers : [],
-      peerOnline: !!msg.peerOnline,
-    };
-    state.lastRoom = msg.code;
-    localStorage.setItem(LS.room, msg.code);
-    el.roomCode.textContent = msg.code;
-
-    if (!previous) {
-      el.thread.innerHTML = "";
-      showScreen("room");
+  function upsertChat(chat) {
+    if (!chat || !chat.id) return;
+    const index = state.chats.findIndex((item) => item.id === chat.id);
+    if (index >= 0) {
+      state.chats[index] = chat;
+    } else {
+      state.chats.push(chat);
     }
-    renderPeer();
-    renderThread();
-    updateRecent();
+    if (chat.peer) {
+      if (chat.peer.online) state.online.add(chat.peer.id);
+      else state.online.delete(chat.peer.id);
+    }
+    sortChats();
   }
 
-  function onMessage(message) {
-    if (!message || !state.room) return;
-    if (state.room.messages.some((m) => m.id === message.id)) return;
-    const wasAtBottom = nearBottom();
-    state.room.messages.push(message);
-    appendMessage(message);
-    if (message.fromId !== state.clientId) {
-      vibrate(12);
-      if (document.hidden) {
-        state.unread += 1;
-        document.title = `(${state.unread}) ${state.baseTitle}`;
-      }
+  function onIncoming(message, chat) {
+    if (!message || !state.me) return;
+    if (chat) {
+      chat.unread = message.chatId === state.activeId ? 0 : chat.unread;
+      upsertChat(chat);
     }
-    if (wasAtBottom || message.fromId === state.clientId) scrollToBottom();
-    clearTyping();
+
+    const list = state.messages.get(message.chatId);
+    if (list && !list.some((item) => item.id === message.id)) {
+      list.push(message);
+      list.sort((a, b) => a.ts - b.ts);
+    }
+
+    const isActive = message.chatId === state.activeId;
+    if (isActive) {
+      const visible = !document.hidden;
+      if (visible) {
+        setUnread(message.chatId, 0);
+        markRead(message.chatId);
+      }
+      renderMessages(true);
+    } else if (message.fromId !== state.me.id) {
+      vibrate(18);
+    }
+
+    renderChatList();
+    updateTitle();
+  }
+
+  function onTyping(msg) {
+    if (!state.me || msg.chatId !== state.activeId) return;
+    if (msg.fromId === state.me.id) return;
+    clearTimeout(state.typingTimer);
+    if (msg.typing) {
+      state.typing = { chatId: msg.chatId, until: Date.now() + 4200 };
+    } else {
+      state.typing = null;
+    }
+    renderTyping();
+    renderChatStatus();
+    state.typingTimer = setTimeout(() => {
+      state.typing = null;
+      renderTyping();
+      renderChatStatus();
+    }, 4300);
+  }
+
+  function onRead(msg) {
+    const list = state.messages.get(msg.chatId);
+    if (list) {
+      list.forEach((message) => {
+        if (message.fromId === state.me.id && !message.readAt) message.readAt = msg.at;
+      });
+    }
+    const chat = findChat(msg.chatId);
+    if (chat && chat.last && chat.last.fromMe && !chat.last.readAt) {
+      chat.last.readAt = msg.at;
+    }
+    if (msg.chatId === state.activeId) renderMessages(true);
+    renderChatList();
+  }
+
+  function onPresence(msg) {
+    if (!msg.userId) return;
+    if (msg.online) state.online.add(msg.userId);
+    else state.online.delete(msg.userId);
+
+    state.chats.forEach((chat) => {
+      if (chat.peer && chat.peer.id === msg.userId) {
+        chat.peer.online = !!msg.online;
+        if (msg.lastSeen) chat.peer.lastSeen = msg.lastSeen;
+      }
+    });
+
+    renderChatList();
+    const chat = activeChat();
+    if (chat && chat.peer && chat.peer.id === msg.userId) {
+      renderChatStatus();
+      renderInfoStatus();
+    }
+  }
+
+  // --------------------------------------------------------------------- //
+  // Sesión
+  // --------------------------------------------------------------------- //
+
+  function showAuthError(message) {
+    el.authError.textContent = message;
+    el.authError.hidden = false;
+  }
+
+  function setAuthMode(mode) {
+    state.authMode = mode;
+    $$(".tab").forEach((tab) => {
+      const active = tab.dataset.mode === mode;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    el.confirmBox.hidden = mode !== "register";
+    el.authSubmit.textContent = mode === "login" ? "Entrar" : "Crear cuenta";
+    el.authPassword.autocomplete = mode === "login" ? "current-password" : "new-password";
+    el.authError.hidden = true;
+  }
+
+  function setAuthBusy(busy) {
+    state.authBusy = busy;
+    el.authSubmit.disabled = busy;
+    el.authSubmit.textContent = busy
+      ? "Un momento…"
+      : state.authMode === "login" ? "Entrar" : "Crear cuenta";
+  }
+
+  function enterApp() {
+    el.viewAuth.hidden = true;
+    el.viewApp.hidden = false;
+    renderMe();
+    connect();
+    loadChats();
+    if (state.pendingUser) {
+      const username = state.pendingUser;
+      state.pendingUser = "";
+      startChat(username).catch((error) => toast(error.message, "error"));
+    }
+  }
+
+  function showAuth(message) {
+    closeSocket();
+    state.replaced = false;
+    state.me = null;
+    state.chats = [];
+    state.chatsLoaded = false;
+    state.activeId = null;
+    state.messages.clear();
+    state.loaded.clear();
+    state.typing = null;
+    document.body.classList.remove("chat-open");
+    el.chatView.hidden = true;
+    el.paneEmpty.hidden = false;
+    el.viewApp.hidden = true;
+    el.viewAuth.hidden = false;
+    el.menu.hidden = true;
+    $$(".modal").forEach((modal) => { modal.hidden = true; });
+    el.authPassword.value = "";
+    el.authConfirm.value = "";
+    setAuthMode("login");
+    updateTitle();
+    if (message) showAuthError(message);
+    if (NATIVE) {
+      el.btnServer.hidden = false;
+      el.serverLabel.textContent = state.server || "sin configurar";
+    }
+  }
+
+  function logoutLocal(message) {
+    localStorage.removeItem(TOKEN_KEY);
+    state.token = "";
+    state.pendingUser = "";
+    showAuth(message);
+  }
+
+  async function doLogout() {
+    try { await api("/api/logout", { method: "POST" }); } catch (_) { /* noop */ }
+    logoutLocal();
+    toast("Sesión cerrada");
+  }
+
+  async function bootstrap() {
+    if (!state.token) {
+      showAuth();
+      return;
+    }
+    if (NATIVE && !state.server) {
+      showAuth();
+      openServerModal();
+      return;
+    }
+    try {
+      const data = await api("/api/me");
+      state.me = data.user;
+      enterApp();
+    } catch (error) {
+      if (!state.token) return;
+      showAuth(error.message);
+    }
+  }
+
+  async function submitAuth(event) {
+    event.preventDefault();
+    if (state.authBusy) return;
+    const username = el.authUsername.value.trim();
+    const password = el.authPassword.value;
+
+    if (username.length < 3) {
+      showAuthError("El usuario debe tener al menos 3 caracteres.");
+      el.authUsername.focus();
+      return;
+    }
+    if (password.length < 6) {
+      showAuthError("La contraseña debe tener al menos 6 caracteres.");
+      el.authPassword.focus();
+      return;
+    }
+    if (state.authMode === "register" && password !== el.authConfirm.value) {
+      showAuthError("Las contraseñas no coinciden.");
+      el.authConfirm.focus();
+      return;
+    }
+
+    el.authError.hidden = true;
+    setAuthBusy(true);
+    const wasRegister = state.authMode === "register";
+    try {
+      const data = await api(
+        wasRegister ? "/api/register" : "/api/login",
+        { method: "POST", body: { username, password } }
+      );
+      state.token = data.token;
+      localStorage.setItem(TOKEN_KEY, state.token);
+      state.me = data.user;
+      el.authPassword.value = "";
+      el.authConfirm.value = "";
+      enterApp();
+      toast(wasRegister ? "Cuenta creada. ¡Bienvenido!" : "Bienvenido de nuevo", "success");
+    } catch (error) {
+      showAuthError(error.message);
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  // --------------------------------------------------------------------- //
+  // Chats
+  // --------------------------------------------------------------------- //
+
+  async function loadChats() {
+    if (!state.token) return;
+    try {
+      const data = await api("/api/chats");
+      const incoming = Array.isArray(data.chats) ? data.chats : [];
+      incoming.forEach((chat) => {
+        if (chat.peer && chat.peer.online) state.online.add(chat.peer.id);
+      });
+      state.chats = incoming;
+      state.chatsLoaded = true;
+      sortChats();
+      renderChatList();
+      updateTitle();
+      if (state.activeId) {
+        if (findChat(state.activeId)) {
+          renderChatHead();
+        } else {
+          closeChat();
+        }
+      }
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  async function loadMessages(chatId) {
+    try {
+      const data = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
+      const server = Array.isArray(data.messages) ? data.messages : [];
+      const local = state.messages.get(chatId) || [];
+      const byId = new Map(server.map((message) => [message.id, message]));
+      local.forEach((message) => {
+        if (!byId.has(message.id)) byId.set(message.id, message);
+      });
+      const all = Array.from(byId.values()).sort((a, b) => a.ts - b.ts);
+      state.messages.set(chatId, all);
+      state.loaded.add(chatId);
+      if (data.chat) upsertChat(data.chat);
+
+      if (state.activeId === chatId) {
+        if (!document.hidden) {
+          setUnread(chatId, 0);
+          markRead(chatId);
+        }
+        renderMessages();
+      }
+      renderChatList();
+      updateTitle();
+    } catch (error) {
+      if (state.activeId === chatId) {
+        el.messages.replaceChildren();
+        const box = document.createElement("div");
+        box.className = "msg-intro";
+        box.textContent = error.message;
+        el.messages.appendChild(box);
+      }
+      toast(error.message, "error");
+    }
+  }
+
+  function setUnread(chatId, value) {
+    const chat = findChat(chatId);
+    if (!chat) return;
+    chat.unread = Math.max(0, value | 0);
+    updateTitle();
+  }
+
+  function markRead(chatId) {
+    const chat = findChat(chatId);
+    if (chat && chat.unread) {
+      chat.unread = 0;
+      updateTitle();
+    }
+    if (!sendWS({ type: "read", chatId })) {
+      api(`/api/chats/${encodeURIComponent(chatId)}/read`, { method: "POST" }).catch(() => {});
+    }
+  }
+
+  function openChat(chatId) {
+    const chat = findChat(chatId);
+    if (!chat) return;
+    state.activeId = chatId;
+    state.typing = null;
+    clearTimeout(state.typingTimer);
+    document.body.classList.add("chat-open");
+    el.chatView.hidden = false;
+    el.paneEmpty.hidden = true;
+    el.messageInput.value = "";
+    resizeInput();
+    updateSendState();
+    renderChatHead();
+    renderChatList();
+
+    if (state.loaded.has(chatId)) {
+      renderMessages();
+    } else {
+      el.messages.replaceChildren();
+      const loading = document.createElement("div");
+      loading.className = "msg-intro";
+      loading.textContent = "Cargando mensajes…";
+      el.messages.appendChild(loading);
+      loadMessages(chatId);
+    }
+
+    setUnread(chatId, 0);
+    markRead(chatId);
+    renderChatList();
+
+    if (window.matchMedia("(min-width: 820px)").matches) {
+      el.messageInput.focus({ preventScroll: true });
+    }
+  }
+
+  function closeChat() {
+    state.activeId = null;
+    state.typing = null;
+    clearTimeout(state.typingTimer);
+    document.body.classList.remove("chat-open");
+    el.chatView.hidden = true;
+    el.paneEmpty.hidden = false;
+    renderChatList();
+  }
+
+  async function startChat(username) {
+    const clean = String(username || "").trim().replace(/^@/, "");
+    if (!clean) return;
+    el.newError.hidden = true;
+    try {
+      const data = await api("/api/chats", { method: "POST", body: { username: clean } });
+      if (!data.chat) throw new Error("No se pudo abrir el chat.");
+      upsertChat(data.chat);
+      el.modalNew.hidden = true;
+      renderChatList();
+      openChat(data.chat.id);
+    } catch (error) {
+      el.newError.textContent = error.message;
+      el.newError.hidden = false;
+    }
   }
 
   // --------------------------------------------------------------------- //
   // Pintado
   // --------------------------------------------------------------------- //
 
-  function nearBottom() {
-    return el.thread.scrollHeight - el.thread.scrollTop - el.thread.clientHeight < 90;
+  function renderMe() {
+    if (!state.me) return;
+    el.meName.textContent = state.me.username;
+    paintAvatar(el.meAvatar, state.me.username);
+    el.myUsername.textContent = `@${state.me.username}`;
+  }
+
+  function renderChatList() {
+    const term = (el.searchChats.value || "").trim().toLowerCase();
+    const chats = state.chats.filter((chat) => {
+      if (!term) return true;
+      const name = (chat.peer && chat.peer.username) || "";
+      const text = (chat.last && chat.last.text) || "";
+      return name.toLowerCase().includes(term) || text.toLowerCase().includes(term);
+    });
+
+    el.chatList.replaceChildren();
+    el.sideEmpty.hidden = state.chats.length > 0;
+
+    if (!chats.length) {
+      if (state.chats.length || term) {
+        const empty = document.createElement("li");
+        empty.className = "results-hint";
+        empty.textContent = term ? "Sin resultados" : "Aún no tienes chats";
+        el.chatList.appendChild(empty);
+      }
+      return;
+    }
+
+    chats.forEach((chat) => {
+      el.chatList.appendChild(chatItem(chat));
+    });
+  }
+
+  function chatItem(chat) {
+    const item = document.createElement("li");
+    item.className = "chat-item" + (chat.id === state.activeId ? " active" : "");
+    item.addEventListener("click", () => openChat(chat.id));
+
+    item.appendChild(avatarWithPresence(chat.peer.username, chat.peer.online));
+
+    const main = document.createElement("div");
+    main.className = "chat-item-main";
+
+    const top = document.createElement("div");
+    top.className = "chat-item-top";
+    const name = document.createElement("span");
+    name.className = "chat-item-name";
+    name.textContent = chat.peer.username;
+    const time = document.createElement("span");
+    time.className = "chat-item-time" + (chat.unread ? " unread" : "");
+    time.textContent = chat.last ? listTime(chat.last.ts) : listTime(chat.createdAt);
+    top.append(name, time);
+
+    const bottom = document.createElement("div");
+    bottom.className = "chat-item-bottom";
+
+    const preview = document.createElement("span");
+    preview.className = "chat-item-preview";
+    if (chat.last) {
+      if (chat.last.fromMe) {
+        preview.appendChild(icon(chat.last.readAt ? "#i-check2" : "#i-check", chat.last.readAt ? "read" : ""));
+      }
+      const text = document.createElement("span");
+      text.className = "preview-text";
+      text.textContent = chat.last.text;
+      preview.appendChild(text);
+    } else {
+      const text = document.createElement("span");
+      text.className = "preview-text";
+      text.textContent = "Di hola 👋";
+      preview.appendChild(text);
+    }
+
+    bottom.appendChild(preview);
+    if (chat.unread) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = chat.unread > 99 ? "99+" : String(chat.unread);
+      bottom.appendChild(badge);
+    }
+
+    main.append(top, bottom);
+    item.appendChild(main);
+    return item;
+  }
+
+  function renderChatHead() {
+    const chat = activeChat();
+    if (!chat) return;
+    paintAvatar(el.chatAvatar, chat.peer.username);
+    el.chatName.textContent = chat.peer.username;
+    renderChatStatus();
+  }
+
+  function renderChatStatus() {
+    const chat = activeChat();
+    if (!chat) return;
+    const typing = state.typing
+      && state.typing.chatId === chat.id
+      && Date.now() < state.typing.until;
+    if (typing) {
+      el.chatStatus.textContent = "escribiendo…";
+      el.chatStatus.classList.add("typing");
+      return;
+    }
+    el.chatStatus.classList.remove("typing");
+    if (chat.peer.online || state.online.has(chat.peer.id)) {
+      el.chatStatus.textContent = "en línea";
+    } else if (chat.peer.lastSeen) {
+      el.chatStatus.textContent = "última vez " + lastSeenLabel(chat.peer.lastSeen);
+    } else {
+      el.chatStatus.textContent = "desconectado";
+    }
+  }
+
+  function isNearBottom() {
+    const box = el.messages;
+    return box.scrollHeight - box.scrollTop - box.clientHeight < 110;
   }
 
   function scrollToBottom() {
     requestAnimationFrame(() => {
-      el.thread.scrollTop = el.thread.scrollHeight;
+      el.messages.scrollTop = el.messages.scrollHeight;
     });
   }
 
+  function renderMessages(preserve = false) {
+    const chat = activeChat();
+    if (!chat) return;
+    const box = el.messages;
+    const near = isNearBottom();
+    const previousTop = box.scrollTop;
+    const messages = state.messages.get(chat.id) || [];
+
+    box.replaceChildren();
+
+    if (!messages.length) {
+      const intro = document.createElement("div");
+      intro.className = "msg-intro";
+      const lock = icon("#i-lock");
+      intro.appendChild(lock);
+      const text = document.createElement("span");
+      text.textContent = ` Los mensajes de este chat son privados. Solo tú y ${chat.peer.username} podéis leerlos.`;
+      intro.appendChild(text);
+      box.appendChild(intro);
+    } else {
+      let lastDay = "";
+      messages.forEach((message) => {
+        const day = dayLabel(message.ts);
+        if (day !== lastDay) {
+          const divider = document.createElement("div");
+          divider.className = "day";
+          divider.textContent = day;
+          box.appendChild(divider);
+          lastDay = day;
+        }
+        box.appendChild(messageNode(message));
+      });
+    }
+
+    const typing = state.typing
+      && state.typing.chatId === chat.id
+      && Date.now() < state.typing.until;
+    if (typing) {
+      const row = document.createElement("div");
+      row.className = "typing-row";
+      const bubble = document.createElement("div");
+      bubble.className = "typing-bubble";
+      bubble.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
+      row.appendChild(bubble);
+      box.appendChild(row);
+    }
+
+    if (preserve && !near) {
+      requestAnimationFrame(() => { box.scrollTop = previousTop; });
+    } else {
+      scrollToBottom();
+    }
+  }
+
+  function renderTyping() {
+    const chat = activeChat();
+    if (!chat) return;
+    if (state.typing && state.typing.chatId === chat.id) {
+      renderMessages(true);
+    } else {
+      const row = el.messages.querySelector(".typing-row");
+      if (row) row.remove();
+    }
+  }
+
   function messageNode(message) {
-    const mine = message.fromId === state.clientId;
-    const item = document.createElement("li");
-    item.className = "msg" + (mine ? " mine" : "");
-    item.dataset.id = message.id;
+    const mine = state.me && message.fromId === state.me.id;
+    const row = document.createElement("div");
+    row.className = "msg" + (mine ? " mine" : "");
+    row.dataset.id = message.id;
 
     const bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.textContent = message.text;
 
-    const meta = document.createElement("div");
-    meta.className = "msg-meta";
-    const author = document.createElement("span");
-    author.className = "msg-author";
-    author.textContent = mine ? "Tú" : message.from || "Amigo";
+    const text = document.createElement("span");
+    text.className = "bubble-text";
+    text.textContent = message.text;
+
+    const meta = document.createElement("span");
+    meta.className = "bubble-meta";
     const time = document.createElement("span");
     time.textContent = timeLabel(message.ts);
-    meta.append(author, time);
+    meta.appendChild(time);
 
-    item.append(bubble, meta);
-    return item;
-  }
-
-  function appendMessage(message) {
-    const empty = el.thread.querySelector(".thread-empty");
-    if (empty) empty.remove();
-    el.thread.appendChild(messageNode(message));
-  }
-
-  function renderThread() {
-    const room = state.room;
-    if (!room) return;
-    el.thread.replaceChildren();
-    if (!room.messages.length) {
-      el.thread.appendChild(emptyState());
-      return;
+    if (mine) {
+      const tick = icon(message.readAt ? "#i-check2" : "#i-check", message.readAt ? "read" : "");
+      meta.appendChild(tick);
     }
-    const frag = document.createDocumentFragment();
-    room.messages.forEach((m) => frag.appendChild(messageNode(m)));
-    el.thread.appendChild(frag);
-    scrollToBottom();
-  }
 
-  function emptyState() {
-    const box = document.createElement("li");
-    box.className = "thread-empty";
-    if (state.room && state.room.peerOnline) {
-      box.innerHTML = "<b>Ya estáis los dos.</b><br>Escribe el primer mensaje.";
-      return box;
-    }
-    const code = document.createElement("span");
-    code.className = "big";
-    code.textContent = state.room ? state.room.code : "·····";
-    box.append(code);
-    const text = document.createElement("span");
-    text.innerHTML =
-      "Comparte este código con tu amigo.<br>Cuando entre, podréis hablar aquí.";
-    box.append(text);
-    return box;
-  }
-
-  function renderPeer() {
-    const room = state.room;
-    if (!room) return;
-    const peerName = room.peers && room.peers[0];
-    if (room.peerOnline) {
-      el.peerLine.classList.add("online");
-      el.peerText.textContent = peerName ? `${peerName} en línea` : "En línea";
-    } else {
-      el.peerLine.classList.remove("online");
-      el.peerText.textContent = peerName
-        ? `${peerName} no está conectado`
-        : "Esperando a tu amigo…";
-    }
-    el.btnSend.disabled = false;
-  }
-
-  function showTyping(name, typing) {
-    clearTimeout(state.typingHide);
-    if (!typing) {
-      el.typing.hidden = true;
-      return;
-    }
-    el.typing.hidden = false;
-    el.typing.textContent = `${name || "Tu amigo"} está escribiendo`;
-    state.typingHide = setTimeout(() => { el.typing.hidden = true; }, 3200);
-  }
-
-  function clearTyping() {
-    clearTimeout(state.typingHide);
-    el.typing.hidden = true;
+    bubble.append(text, meta);
+    row.appendChild(bubble);
+    return row;
   }
 
   // --------------------------------------------------------------------- //
-  // Acciones
+  // Escribir / enviar
   // --------------------------------------------------------------------- //
 
-  function createRoom() {
-    if (!send({ type: "create" })) return;
-    el.btnCreate.disabled = true;
-    setTimeout(() => { el.btnCreate.disabled = false; }, 1200);
+  function updateSendState() {
+    el.btnSend.disabled = !el.messageInput.value.trim() || !state.activeId;
   }
 
-  function joinRoom(code, silent = false) {
-    const clean = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
-    if (clean.length !== 5) {
-      if (!silent) {
-        el.joinError.textContent = "El código debe tener 5 caracteres.";
-        el.joinError.hidden = false;
-      }
-      return;
-    }
-    if (!send({ type: "join", code: clean })) return;
-    if (!silent) el.btnDoJoin.disabled = true;
+  function resizeInput() {
+    const node = el.messageInput;
+    node.style.height = "auto";
+    node.style.height = Math.min(node.scrollHeight, 124) + "px";
   }
 
   function submitMessage() {
-    const text = el.inputText.value.trim();
-    if (!text) return;
-    if (!send({ type: "send", text })) return;
-    el.inputText.value = "";
+    const text = el.messageInput.value.trim();
+    if (!text || !state.activeId) return;
+    if (!sendWS({ type: "send", chatId: state.activeId, text })) {
+      toast("Sin conexión. Espera un momento…", "error");
+      return;
+    }
+    el.messageInput.value = "";
     resizeInput();
+    updateSendState();
     sendTyping(false);
-    el.inputText.focus({ preventScroll: true });
+    el.messageInput.focus({ preventScroll: true });
   }
 
   function sendTyping(value) {
-    if (!state.room) return;
+    if (!state.activeId) return;
     const now = Date.now();
     if (value && now - state.lastTypingSent < 1200) return;
     if (!value && !state.lastTypingSent) return;
     state.lastTypingSent = value ? now : 0;
-    send({ type: "typing", typing: value });
+    sendWS({ type: "typing", chatId: state.activeId, typing: value });
   }
 
-  function resizeInput() {
-    const node = el.inputText;
-    node.style.height = "auto";
-    node.style.height = Math.min(node.scrollHeight, 128) + "px";
+  // --------------------------------------------------------------------- //
+  // Modales
+  // --------------------------------------------------------------------- //
+
+  function openNewModal() {
+    el.newError.hidden = true;
+    el.userQuery.value = "";
+    el.userResults.replaceChildren();
+    el.resultsHint.hidden = false;
+    el.resultsHint.textContent = "Escribe al menos 2 letras.";
+    el.myUsername.textContent = state.me ? `@${state.me.username}` : "@…";
+    el.modalNew.hidden = false;
+    setTimeout(() => el.userQuery.focus(), 60);
   }
 
-  function chatLink() {
-    return state.room ? `${publicBase()}/?code=${state.room.code}` : publicBase();
-  }
-
-  async function copyCode() {
-    const ok = await copyText(chatLink());
-    toast(ok ? "Enlace copiado" : "No se pudo copiar", ok ? "success" : "error");
-  }
-
-  async function shareCode() {
-    if (!state.room) return;
-    const payload = {
-      title: "MovilChat",
-      text: `Hablemos por MovilChat. Código: ${state.room.code}`,
-      url: chatLink(),
-    };
-    if (navigator.share) {
-      try { await navigator.share(payload); return; } catch (_) { /* cancelado */ }
+  function renderUserResults(users) {
+    el.userResults.replaceChildren();
+    if (!users.length) {
+      el.resultsHint.hidden = false;
+      el.resultsHint.textContent = "No encontramos a nadie con ese usuario.";
+      return;
     }
-    const ok = await copyText(payload.url);
-    toast(ok ? "Enlace copiado" : "No se pudo copiar", ok ? "success" : "error");
+    el.resultsHint.hidden = true;
+    users.forEach((user) => {
+      const item = document.createElement("li");
+      item.appendChild(avatarWithPresence(user.username, user.online));
+      const copy = document.createElement("div");
+      copy.className = "user-copy";
+      const strong = document.createElement("strong");
+      strong.textContent = user.username;
+      const status = document.createElement("span");
+      status.textContent = user.online ? "en línea" : "desconectado";
+      copy.append(strong, status);
+      item.appendChild(copy);
+      item.appendChild(icon("#i-chevron"));
+      item.addEventListener("click", () => startChat(user.username));
+      el.userResults.appendChild(item);
+    });
   }
 
-  function leaveRoom() {
-    if (state.room) send({ type: "leave" });
-    state.room = null;
-    clearTyping();
-    showScreen("home");
-    updateRecent();
+  async function searchUsers() {
+    const query = el.userQuery.value.trim();
+    if (query.length < 2) {
+      el.userResults.replaceChildren();
+      el.resultsHint.hidden = false;
+      el.resultsHint.textContent = "Escribe al menos 2 letras.";
+      return;
+    }
+    try {
+      const data = await api(`/api/users?q=${encodeURIComponent(query)}`);
+      if (el.userQuery.value.trim() !== query) return;
+      renderUserResults(Array.isArray(data.users) ? data.users : []);
+    } catch (error) {
+      el.newError.textContent = error.message;
+      el.newError.hidden = false;
+    }
   }
 
-  // -- servidor (app Android) -------------------------------------------- //
+  function openInfo() {
+    const chat = activeChat();
+    if (!chat) return;
+    paintAvatar(el.infoAvatar, chat.peer.username);
+    el.infoName.textContent = chat.peer.username;
+    el.infoUsername.textContent = `@${chat.peer.username}`;
+    el.infoPeerName.textContent = chat.peer.username;
+    renderInfoStatus();
+    el.modalInfo.hidden = false;
+  }
+
+  function renderInfoStatus() {
+    const chat = activeChat();
+    if (!chat) return;
+    if (chat.peer.online || state.online.has(chat.peer.id)) {
+      el.infoStatus.textContent = "en línea";
+    } else if (chat.peer.lastSeen) {
+      el.infoStatus.textContent = "última vez " + lastSeenLabel(chat.peer.lastSeen);
+    } else {
+      el.infoStatus.textContent = "desconectado";
+    }
+  }
+
   function openServerModal() {
     if (!NATIVE) return;
     el.serverUrl.value = state.server || "";
     el.serverError.hidden = true;
     el.modalServer.hidden = false;
-    setTimeout(() => el.serverUrl.focus(), 80);
+    setTimeout(() => el.serverUrl.focus(), 70);
   }
 
-  function submitServer() {
+  function saveServer() {
     const url = normalizeServer(el.serverUrl.value);
     if (!url) {
-      el.serverError.textContent =
-        "Dirección no válida. Ejemplo: https://mi-chat.onrender.com";
+      el.serverError.textContent = "Dirección no válida. Ejemplo: https://mi-chat.onrender.com";
       el.serverError.hidden = false;
       return;
     }
@@ -639,15 +1222,26 @@
     localStorage.setItem(SERVER_KEY, url);
     el.modalServer.hidden = true;
     el.serverLabel.textContent = url;
+    closeSocket();
     state.replaced = false;
     state.reconnectAttempt = 0;
-    clearTimeout(state.reconnectTimer);
-    if (state.ws) {
-      state.manualClose = true;
-      try { state.ws.close(); } catch (_) { /* noop */ }
-      state.ws = null;
+    if (state.token) bootstrap();
+    else showAuth();
+  }
+
+  function shareUser(username) {
+    const url = `${publicBase()}/?u=${encodeURIComponent(username)}`;
+    if (navigator.share) {
+      navigator.share({
+        title: "MovilChat",
+        text: `Habla conmigo en MovilChat. Mi usuario es @${username}`,
+        url,
+      }).catch(() => {});
+      return;
     }
-    connect();
+    copyText(url).then((ok) => {
+      toast(ok ? "Enlace copiado" : "No se pudo copiar", ok ? "success" : "error");
+    });
   }
 
   // --------------------------------------------------------------------- //
@@ -655,65 +1249,74 @@
   // --------------------------------------------------------------------- //
 
   function bindEvents() {
-    el.inputName.addEventListener("input", () => {
-      const value = el.inputName.value.slice(0, 16);
-      state.name = value;
-      localStorage.setItem(LS.name, value);
-      clearTimeout(bindEvents._timer);
-      bindEvents._timer = setTimeout(() => {
-        if (value.trim()) send({ type: "set_name", name: value.trim() });
-      }, 600);
-    });
-    el.inputName.addEventListener("blur", () => {
-      if (!el.inputName.value.trim()) {
-        state.name = "Invitado";
-        el.inputName.value = state.name;
-        localStorage.setItem(LS.name, state.name);
-      }
+    el.authForm.addEventListener("submit", submitAuth);
+
+    $$(".tab").forEach((tab) => {
+      tab.addEventListener("click", () => setAuthMode(tab.dataset.mode));
     });
 
-    el.btnCreate.addEventListener("click", createRoom);
-
-    el.btnOpenJoin.addEventListener("click", () => {
-      el.joinCode.value = "";
-      el.joinError.hidden = true;
-      el.btnDoJoin.disabled = false;
-      el.modalJoin.hidden = false;
-      setTimeout(() => el.joinCode.focus(), 80);
+    el.btnEye.addEventListener("click", () => {
+      const visible = el.authPassword.type === "text";
+      el.authPassword.type = visible ? "password" : "text";
+      el.btnEye.querySelector("use").setAttribute("href", visible ? "#i-eye" : "#i-eye-off");
+      el.btnEye.setAttribute("aria-label", visible ? "Mostrar contraseña" : "Ocultar contraseña");
     });
 
-    el.btnDoJoin.addEventListener("click", () => joinRoom(el.joinCode.value));
+    el.btnNew.addEventListener("click", openNewModal);
+    el.btnEmptyNew.addEventListener("click", openNewModal);
+    el.btnPaneNew.addEventListener("click", openNewModal);
 
-    el.joinCode.addEventListener("input", () => {
-      el.joinCode.value = el.joinCode.value
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, "")
-        .slice(0, 5);
-      el.joinError.hidden = true;
+    el.btnMenu.addEventListener("click", (event) => {
+      event.stopPropagation();
+      el.menu.hidden = !el.menu.hidden;
     });
 
-    el.joinCode.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        joinRoom(el.joinCode.value);
-      }
+    el.menu.addEventListener("click", (event) => event.stopPropagation());
+
+    document.addEventListener("click", () => {
+      el.menu.hidden = true;
     });
 
-    el.btnRecent.addEventListener("click", () => joinRoom(state.lastRoom));
+    el.btnLogout.addEventListener("click", doLogout);
 
-    el.btnBack.addEventListener("click", leaveRoom);
-    el.btnCopyCode.addEventListener("click", copyCode);
-    el.btnShare.addEventListener("click", shareCode);
+    el.btnCopyUser.addEventListener("click", async () => {
+      if (!state.me) return;
+      const ok = await copyText(`@${state.me.username}`);
+      toast(ok ? "Usuario copiado" : "No se pudo copiar", ok ? "success" : "error");
+    });
 
-    el.compose.addEventListener("submit", (event) => {
+    el.btnCopyMyUser.addEventListener("click", async () => {
+      if (!state.me) return;
+      const ok = await copyText(`@${state.me.username}`);
+      toast(ok ? "Usuario copiado" : "No se pudo copiar", ok ? "success" : "error");
+    });
+
+    el.searchChats.addEventListener("input", renderChatList);
+
+    el.btnBack.addEventListener("click", closeChat);
+    el.btnChatInfo.addEventListener("click", openInfo);
+
+    el.btnCopyPeer.addEventListener("click", async () => {
+      const chat = activeChat();
+      if (!chat) return;
+      const ok = await copyText(`@${chat.peer.username}`);
+      toast(ok ? "Usuario copiado" : "No se pudo copiar", ok ? "success" : "error");
+    });
+
+    el.btnSharePeer.addEventListener("click", () => {
+      const chat = activeChat();
+      if (chat) shareUser(chat.peer.username);
+    });
+
+    el.composer.addEventListener("submit", (event) => {
       event.preventDefault();
       submitMessage();
     });
 
-    el.inputText.addEventListener("input", () => {
+    el.messageInput.addEventListener("input", () => {
       resizeInput();
-      const hasText = !!el.inputText.value.trim();
-      if (hasText) {
+      updateSendState();
+      if (el.messageInput.value.trim()) {
         sendTyping(true);
         clearTimeout(state.typingStop);
         state.typingStop = setTimeout(() => sendTyping(false), 2200);
@@ -722,18 +1325,30 @@
       }
     });
 
-    el.inputText.addEventListener("keydown", (event) => {
+    el.messageInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         submitMessage();
       }
     });
 
-    el.inputText.addEventListener("blur", () => sendTyping(false));
+    el.messageInput.addEventListener("blur", () => sendTyping(false));
 
-    $$("[data-close-modal]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const modal = btn.closest(".modal");
+    el.userQuery.addEventListener("input", () => {
+      clearTimeout(state.userSearchTimer);
+      state.userSearchTimer = setTimeout(searchUsers, 240);
+    });
+
+    el.userQuery.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      const query = el.userQuery.value.trim();
+      if (query) startChat(query);
+    });
+
+    $$("[data-close-modal]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const modal = button.closest(".modal");
         if (modal) modal.hidden = true;
       });
     });
@@ -744,12 +1359,23 @@
       });
     });
 
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      el.menu.hidden = true;
+      $$(".modal").forEach((modal) => { modal.hidden = true; });
+    });
+
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) clearUnread();
+      if (!document.hidden && state.activeId) {
+        setUnread(state.activeId, 0);
+        markRead(state.activeId);
+        renderChatList();
+        updateTitle();
+      }
     });
 
     window.addEventListener("online", () => {
-      if (!state.connected) {
+      if (!state.connected && state.token) {
         state.reconnectAttempt = 0;
         connect();
       }
@@ -758,22 +1384,18 @@
     if (NATIVE) {
       el.btnServer.hidden = false;
       el.btnServer.addEventListener("click", openServerModal);
-      el.btnSaveServer.addEventListener("click", submitServer);
+      el.btnSaveServer.addEventListener("click", saveServer);
       el.serverUrl.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") submitServer();
+        if (event.key === "Enter") saveServer();
       });
     }
   }
 
   function parseDeepLink() {
     const params = new URLSearchParams(location.search);
-    const code = (params.get("code") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
-    if (code.length === 5) {
-      state.pendingCode = code;
-      el.joinCode.value = code;
-      history.replaceState(null, "", location.pathname);
-    } else if (params.has("new")) {
-      state.pendingCreate = true;
+    const user = (params.get("u") || "").trim().replace(/^@/, "").slice(0, 20);
+    if (user) {
+      state.pendingUser = user;
       history.replaceState(null, "", location.pathname);
     }
   }
@@ -786,21 +1408,22 @@
 
   function init() {
     cacheElements();
-    el.inputName.value = state.name;
     bindEvents();
     parseDeepLink();
-    updateRecent();
+    setAuthMode("login");
+    updateSendState();
     resizeInput();
 
     if (NATIVE) {
+      el.btnServer.hidden = false;
       el.serverLabel.textContent = state.server || "sin configurar";
     }
 
-    if (NATIVE && !state.server) {
-      setConn("unset");
-      openServerModal();
+    if (state.token && !(NATIVE && !state.server)) {
+      bootstrap();
     } else {
-      connect();
+      showAuth();
+      if (NATIVE && !state.server) openServerModal();
     }
 
     registerServiceWorker();
