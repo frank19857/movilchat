@@ -324,6 +324,13 @@
           el.inputName.value = msg.name;
         }
         setConn("online");
+        if (state.room && !msg.room) {
+          state.room = null;
+          clearTyping();
+          showScreen("home");
+          updateRecent();
+          toast("La sala se cerró por inactividad", "error");
+        }
         if (state.pendingCode) {
           const code = state.pendingCode;
           state.pendingCode = null;

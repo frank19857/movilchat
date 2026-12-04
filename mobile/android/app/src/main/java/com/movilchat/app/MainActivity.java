@@ -1,4 +1,4 @@
-﻿package com.movilchat.app;
+package com.movilchat.app;
 
 import android.os.Bundle;
 import androidx.activity.EdgeToEdge;

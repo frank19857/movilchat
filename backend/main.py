@@ -202,6 +202,7 @@ class Manager:
             "clientId": cid,
             "name": client.name,
             "version": VERSION,
+            "room": client.room_code,
         })
 
         # Volver a la sala tras una reconexión (pantalla apagada, red móvil…).
