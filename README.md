@@ -61,6 +61,12 @@ en memoria.
 
 ## App Android (APK)
 
+**Descarga directa:**
+<https://github.com/frank19857/movilchat/releases/download/v1.0/MovilChat-1.0.apk>
+
+El APK ya trae configurada la URL `https://movilchat.onrender.com`, así que se
+conecta solo al abrirlo (no hay que escribir ninguna dirección).
+
 La carpeta `mobile/` contiene el proyecto Capacitor. Para compilar:
 
 ```powershell
