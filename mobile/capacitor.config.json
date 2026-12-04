@@ -1,0 +1,13 @@
+{
+  "appId": "com.movilchat.app",
+  "appName": "MovilChat",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#070b14"
+  }
+}

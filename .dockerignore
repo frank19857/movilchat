@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+tests
+node_modules
+mobile
+*.apk
+*.png
+!frontend/static/icons/*.png
